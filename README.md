@@ -16,18 +16,24 @@ ScriptSmith is an offline-first writing studio designed specifically for writers
 
 The first foundation is a Tauri desktop application with a vanilla HTML/CSS/JavaScript frontend and a Rust desktop layer. Tauri officially supports a JavaScript frontend with a Rust backend and native desktop packaging. The project follows Tauri's standard `src` + `src-tauri` structure.
 
-## Current foundation
+## What ScriptSmith is today
 
-- Application shell
-- Writing editor
-- Basic formatting toolbar
-- Document model
-- Native Open/Save dialogs
-- Local ScriptSmith JSON document format
-- Word and character counts
-- Tauri desktop configuration
-- Windows MSI/NSIS packaging targets
-- Capability configuration
+- Android app (APK) and desktop builds, offline-first
+- Writing editor with chapters, characters, worlds, timeline, notes,
+  prologue/epilogue, and page layout tools
+- Local ScriptSmith JSON document format with native open/save/export
+- Optional free account (Supabase): manuscripts and settings sync between
+  phone and computer. Sign in on any device and pick up where you left off.
+  Every account's work is fully separate and protected by database-level
+  Row Level Security. Sync on save, on reconnect, and every 5 minutes.
+- Deletions propagate across devices; edit conflicts keep both versions.
+- Optional website sync: push/pull chapters to a Snyder Scriptorium
+  Manuscript Studio via a sync token from the website admin.
+- In-app updater: the app checks snyderscriptorium.com for new builds and
+  installs them. CI builds every push to main and publishes the APK to the
+  `beta` GitHub release automatically.
+- Word and character counts, autosave with a writer-chosen interval
+  (30 seconds to 10 minutes), backups, and autosave recovery.
 
 ## Development
 
