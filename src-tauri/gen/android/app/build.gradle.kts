@@ -39,6 +39,19 @@ android {
             }
         }
         getByName("release") {
+            // Signed in CI from secrets (ANDROID_KEYSTORE_* env). Without the
+            // env vars the release stays unsigned and local debug builds are
+            // unaffected. One persistent key for every build means updates
+            // install in place instead of requiring reinstall.
+            val keystoreFile = System.getenv("ANDROID_KEYSTORE_FILE")
+            if (keystoreFile != null) {
+                signingConfig = signingConfigs.create("release").apply {
+                    storeFile = file(keystoreFile)
+                    storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                    keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: "scriptsmith"
+                    keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+                }
+            }
             optimization {
                enable = true
             }
