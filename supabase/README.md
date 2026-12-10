@@ -87,8 +87,12 @@ Never commit `.env` to git.
 - **Conflicts:** if the same manuscript was edited on two devices between
   syncs, the **newer edit wins** (compared by save time). There's no merge
   screen yet — so sync before switching devices when you can.
-- **Not yet:** deleted manuscripts don't sync their deletion (the surviving
-  copy comes back on next sync). Real-time live sync isn't on yet either.
+- **Deletions:** deleting a manuscript on one device deletes it everywhere on
+  the next sync (via the `deleted_manuscripts` table — re-run `schema.sql`
+  once in the SQL Editor to add it; it is safe to re-run).
+- **Conflicts:** if the same manuscript was edited on two devices between
+  syncs, the newer edit wins AND the older edit is kept as a separate
+  "(conflict copy)" document, so no writing is ever silently lost.
 
 ## Cost
 

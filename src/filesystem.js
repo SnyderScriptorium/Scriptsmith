@@ -41,9 +41,24 @@ export async function saveToLibrary(document) {
   try { await mkdir(LIBRARY_DIR,{baseDir:BaseDirectory.AppData,recursive:true}); await writeTextFile(`${LIBRARY_DIR}/${id}.json`,JSON.stringify(record,null,2),{baseDir:BaseDirectory.AppData}); }
   catch(error){ writeLocalLibrary(record); }
 }
-export async function deleteLibraryDocument(documentOrId){
+// Tombstones: every local delete is recorded so the sync layer can propagate
+// it to the account and the writer's other devices. Without this, a deleted
+// manuscript used to resurrect from the cloud on the next sync.
+const TOMBSTONE_KEY = 'scriptsmith-deleted-ids';
+function readTombstones(){try{const t=JSON.parse(localStorage.getItem(TOMBSTONE_KEY)||'[]');return Array.isArray(t)?t:[];}catch(_){return [];}}
+export function recordTombstone(id){
+  try{
+    const list=readTombstones().filter(t=>t.id!==id);
+    list.push({id, deletedAt:new Date().toISOString()});
+    localStorage.setItem(TOMBSTONE_KEY,JSON.stringify(list));
+  }catch(_){}
+}
+export function clearTombstone(id){try{localStorage.setItem(TOMBSTONE_KEY,JSON.stringify(readTombstones().filter(t=>t.id!==id)));}catch(_){}}
+export { readTombstones };
+export async function deleteLibraryDocument(documentOrId, {tombstone=true}={}){
   const id=typeof documentOrId==='string' ? documentOrId : (documentOrId?.libraryId||documentOrId?.id);
   if(!id)return false;
+  if(tombstone)recordTombstone(id);
   let removed=false;
   try { const path=`${LIBRARY_DIR}/${id}.json`; if(await exists(path,{baseDir:BaseDirectory.AppData})){await remove(path,{baseDir:BaseDirectory.AppData});removed=true;} } catch(_){}
   try { const all=localLibrary(); if(Object.prototype.hasOwnProperty.call(all,id)){delete all[id];localStorage.setItem(LOCAL_LIBRARY_KEY,JSON.stringify(all));removed=true;} } catch(_){}

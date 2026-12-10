@@ -32,7 +32,7 @@
 //   devices between syncs, the device that syncs second wins.
 
 import { createClient } from '@supabase/supabase-js';
-import { listLibraryDocuments, saveToLibrary } from './filesystem.js';
+import { listLibraryDocuments, saveToLibrary, deleteLibraryDocument, readTombstones, clearTombstone } from './filesystem.js';
 
 const LS_URL_KEY = 'scriptsmith-sync-url';
 const LS_ANON_KEY = 'scriptsmith-sync-anon-key';
@@ -364,6 +364,57 @@ export async function syncSettings() {
 }
 
 // ---------------------------------------------------------------------------
+// Sync state helpers (three-way merge + tombstones)
+// ---------------------------------------------------------------------------
+
+function sb() { return getClient(); }
+
+const SYNC_STAMPS_KEY = 'scriptsmith-sync-stamps';
+function readSyncStamps() {
+  try {
+    const v = JSON.parse(
+      typeof localStorage !== 'undefined' ? localStorage.getItem(SYNC_STAMPS_KEY) : '{}'
+    );
+    return v && typeof v === 'object' ? v : {};
+  } catch (_) { return {}; }
+}
+function writeSyncStamps(stamps) {
+  try {
+    if (typeof localStorage !== 'undefined')
+      localStorage.setItem(SYNC_STAMPS_KEY, JSON.stringify(stamps));
+  } catch (_) {}
+}
+
+/**
+ * Both sides changed since the last sync. The newer edit becomes the
+ * canonical document; the older edit is preserved as a separate conflict
+ * copy (new id) and uploaded so it exists on every device. Nothing is
+ * silently overwritten.
+ */
+async function resolveConflict(local, remote, stamps) {
+  const localNewer = newerThan(local.updatedAt, remote.updatedAt);
+  const winner = localNewer ? local : remote;
+  const loser = localNewer ? remote : local;
+  const when = new Date(loser.updatedAt || Date.now()).toLocaleString();
+  const copy = {
+    ...structuredClone(loser),
+    id: crypto.randomUUID(),
+    title: `${loser.title || 'Untitled Document'} (conflict copy, ${when})`,
+    updatedAt: new Date().toISOString(),
+  };
+  // Preserve the losing edit as its own library document.
+  await saveToLibrary(copy);
+  await uploadManuscript(copy);
+  // Make the winning edit canonical everywhere.
+  if (localNewer) {
+    await uploadManuscript(winner);
+  } else {
+    await saveToLibrary(winner);
+  }
+  stamps[local.id] = new Date().toISOString();
+}
+
+// ---------------------------------------------------------------------------
 // Manuscript sync operations
 // ---------------------------------------------------------------------------
 
@@ -408,54 +459,127 @@ export async function downloadManuscripts() {
  */
 export async function syncNow() {
   getClient(); // throws early if unconfigured
-  await requireUser(); // throws early if signed out
+  const user = await requireUser(); // throws early if signed out
 
-  const result = { uploaded: 0, downloaded: 0, upToDate: 0, errors: [], settingsUploaded: 0, settingsDownloaded: 0 };
+  const result = { uploaded: 0, downloaded: 0, upToDate: 0, conflicts: 0, deleted: 0, errors: [], settingsUploaded: 0, settingsDownloaded: 0 };
 
-  const localDocs = await listLibraryDocuments();
-  const remoteDocs = await downloadManuscripts();
+  // --- Phase A: propagate deletions (tombstones) --------------------------
+  // Local deletes are pushed first so a deleted manuscript cannot resurrect.
+  const localTombstones = readTombstones();
+  for (const t of localTombstones) {
+    try {
+      await sb().from('manuscripts').delete().eq('id', t.id);
+      await sb().from('deleted_manuscripts').upsert(
+        { id: t.id, user_id: user.id, deleted_at: t.deletedAt },
+        { onConflict: 'id,user_id' }
+      );
+      clearTombstone(t.id);
+      result.deleted++;
+    } catch (e) {
+      // If the tombstones table is not installed yet (older schema), keep
+      // the local tombstone queued instead of dropping it.
+      result.errors.push({ id: t.id, phase: 'delete', message: e.message });
+    }
+  }
 
-  const localById = new Map(localDocs.map((d) => [d.id, d]));
+  // Remote tombstones: deleted on another device -> delete here too.
+  let remoteTombstones = [];
+  try {
+    const { data, error } = await sb()
+      .from('deleted_manuscripts')
+      .select('id')
+      .eq('user_id', user.id);
+    if (error) throw new Error(error.message);
+    remoteTombstones = (data || []).map((r) => r.id);
+  } catch (_) {
+    remoteTombstones = []; // table not installed yet; deletions just won't propagate
+  }
+
+  const localDocs = (await listLibraryDocuments()).filter(
+    (d) => !remoteTombstones.includes(d.id) || readTombstones().some((t) => t.id === d.id)
+  );
+  // Apply remote deletes to local copies (without creating new tombstones).
+  for (const id of remoteTombstones) {
+    if (localDocs.some((d) => d.id === id)) {
+      try {
+        await deleteLibraryDocument(id, { tombstone: false });
+        result.deleted++;
+      } catch (e) {
+        result.errors.push({ id, phase: 'remote-delete', message: e.message });
+      }
+    }
+  }
+
+  const aliveLocal = localDocs.filter((d) => !remoteTombstones.includes(d.id));
+  const remoteDocs = (await downloadManuscripts()).filter(
+    (d) => !remoteTombstones.includes(d.id)
+  );
+
+  // --- Phase B: three-way merge with per-document sync stamps -------------
+  // A "conflict" means BOTH sides changed since this device last synced the
+  // document. Old behavior silently overwrote the older edit. Now the newer
+  // edit wins AND the older edit is preserved as a separate conflict copy,
+  // uploaded too, so no writing is ever lost.
+  const stamps = readSyncStamps();
+  const localById = new Map(aliveLocal.map((d) => [d.id, d]));
   const remoteById = new Map(remoteDocs.map((d) => [d.id, d]));
 
-  // Push phase: local-only docs, plus locals that are newer than remote.
-  for (const doc of localDocs) {
+  for (const doc of aliveLocal) {
     const remote = remoteById.get(doc.id);
     try {
-      if (!remote || newerThan(doc.updatedAt, remote.updatedAt)) {
+      if (!remote) {
         await uploadManuscript(doc);
+        stamps[doc.id] = new Date().toISOString();
         result.uploaded++;
+        continue;
+      }
+      const stamp = stamps[doc.id] ? new Date(stamps[doc.id]).getTime() : 0;
+      const localChanged = new Date(doc.updatedAt || 0).getTime() > stamp;
+      const remoteChanged = new Date(remote.updatedAt || 0).getTime() > stamp;
+      if (localChanged && remoteChanged) {
+        await resolveConflict(doc, remote, stamps);
+        result.conflicts++;
+      } else if (localChanged && !remoteChanged) {
+        await uploadManuscript(doc);
+        stamps[doc.id] = new Date().toISOString();
+        result.uploaded++;
+      } else if (!localChanged && remoteChanged) {
+        await saveToLibrary(remote);
+        stamps[doc.id] = new Date().toISOString();
+        result.downloaded++;
+      } else {
+        result.upToDate++;
       }
     } catch (e) {
       result.errors.push({ id: doc.id, phase: 'upload', message: e.message });
     }
   }
 
-  // Pull phase: remote-only docs, plus remotes that are newer than local.
-  // saveToLibrary migrates the document shape on the way in.
+  // Remote-only docs download (unless tombstoned locally).
+  const pendingLocalDeletes = new Set(readTombstones().map((t) => t.id));
   for (const doc of remoteDocs) {
-    const local = localById.get(doc.id);
+    if (localById.has(doc.id) || pendingLocalDeletes.has(doc.id)) continue;
     try {
-      if (!local || newerThan(doc.updatedAt, local.updatedAt)) {
-        await saveToLibrary(doc);
-        result.downloaded++;
-      } else {
-        result.upToDate++;
-      }
+      await saveToLibrary(doc);
+      stamps[doc.id] = new Date().toISOString();
+      result.downloaded++;
     } catch (e) {
       result.errors.push({ id: doc.id, phase: 'download', message: e.message });
     }
   }
 
+  writeSyncStamps(stamps);
+
   // Settings phase: theme, font, and preferences follow the account too.
   // Never fatal — a settings failure must not break manuscript sync.
   try {
-    const s = await syncSettings();
-    if (s.uploaded) result.settingsUploaded++;
-    if (s.downloaded) result.settingsDownloaded++;
+    const sres = await syncSettings();
+    if (sres.uploaded) result.settingsUploaded++;
+    if (sres.downloaded) result.settingsDownloaded++;
   } catch (e) {
     result.errors.push({ id: 'settings', phase: 'settings', message: e.message });
   }
 
   return result;
 }
+

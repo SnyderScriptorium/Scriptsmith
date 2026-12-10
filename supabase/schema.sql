@@ -89,3 +89,41 @@ create policy "Users can delete their own settings"
   using (auth.uid() = user_id);
 
 grant select, insert, update, delete on public.user_settings to anon, authenticated;
+
+-- ============================================================================
+-- Deletion tombstones (one row per deleted manuscript per user)
+-- Lets a delete on one device propagate to the writer's other devices.
+-- Without this table the app still syncs, but deletions will not propagate.
+-- ============================================================================
+
+create table if not exists public.deleted_manuscripts (
+  id uuid not null,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  deleted_at timestamptz not null default now(),
+  primary key (id, user_id)
+);
+
+alter table public.deleted_manuscripts enable row level security;
+
+drop policy if exists "Users can read their own deletions" on public.deleted_manuscripts;
+create policy "Users can read their own deletions"
+  on public.deleted_manuscripts for select
+  using (auth.uid() = user_id);
+
+drop policy if exists "Users can insert their own deletions" on public.deleted_manuscripts;
+create policy "Users can insert their own deletions"
+  on public.deleted_manuscripts for insert
+  with check (auth.uid() = user_id);
+
+drop policy if exists "Users can update their own deletions" on public.deleted_manuscripts;
+create policy "Users can update their own deletions"
+  on public.deleted_manuscripts for update
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+drop policy if exists "Users can delete their own deletions" on public.deleted_manuscripts;
+create policy "Users can delete their own deletions"
+  on public.deleted_manuscripts for delete
+  using (auth.uid() = user_id);
+
+grant select, insert, update, delete on public.deleted_manuscripts to anon, authenticated;
